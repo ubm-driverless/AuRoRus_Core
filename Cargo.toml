@@ -1,7 +1,7 @@
 [package]
 name = "aurorus"
 description = "Threads sharing data through named, typed topics - one writer, many readers - with waiting, recording and algorithms that can be swapped while everything runs"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Enrico Mannocci <enrico.mannocci99@gmail.com>"]

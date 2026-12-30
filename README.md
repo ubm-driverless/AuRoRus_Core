@@ -1,55 +1,47 @@
 # AuRoRus Core
 
-A small Rust framework for programs made of independent threads that share data
-through named, typed topics.
+**Write robots, simulators and controllers as independent threads that share
+data through topics.** In Rust, in one process, with next to no overhead.
 
-It suits programs where several things happen at once, each at its own pace:
-sensors are read, states estimated, commands computed, results recorded. It
-knows nothing about what the data means, and has no opinion on it.
-
-```mermaid
-flowchart LR
-    S["Sensor"] -- "measurement" --> E["Estimator"]
-    E -- "state" --> C["Controller"]
-    C -- "command" --> A["Actuator"]
-    E -- "state" --> D["Display"]
+```text
+              measurement             state              command
+  ┌────────┐             ┌───────────┐       ┌────────────┐       ┌──────────┐
+  │ Sensor │ ──────────▶ │ Estimator │ ────▶ │ Controller │ ────▶ │ Actuator │
+  └────────┘             └───────────┘   │   └────────────┘       └──────────┘
+                                         │   ┌─────────┐
+                                         └─▶ │ Display │
+                                             └─────────┘
 ```
 
-Each box is an **executor**, with a thread of its own. Each arrow is a **topic**.
-No box knows the others, so any can be replaced, tested or left out by itself.
+Each box is an *executor*, with a thread of its own and its own pace. Each arrow
+is a *topic*: a name, a type, one writer, any number of readers. No box knows the
+others, so any can be replaced, tested or left out by itself.
 
-- **One writer per topic**, any number of readers. Checked before anything runs.
-- **The latest value, or every value** in order, whichever a topic is for.
-- **Waiting instead of polling**: an executor can sleep until a topic is written,
-  and wakes up right then, or as soon as it is told to stop.
-- **Interchangeable algorithms**: many are ready, one computes, and they can be
-  swapped while everything else keeps running. A safe command takes over when none
-  has anything to say.
-- **Recording**: any topic can be recorded to a file, with no code of its own.
-- **Little to learn, and to read**: one trait to implement, no macros, no code
-  generation, no asynchronous runtime.
+## What you get
 
-## Is it for you?
+- **Fast reactions.** An executor sleeps until the topic it needs is written, and
+  is typically at work within 0.2 ms. No polling, no fixed delays.
+- **The latest value, or every value.** A controller wants the newest state; an
+  estimator must not miss a sample. Each topic is one or the other.
+- **Algorithms you can swap while everything runs.** All are ready, one computes.
+  A switch usually takes less than a millisecond, and a safe command takes over if
+  an algorithm finishes, crashes or goes silent.
+- **Recordings for free.** Any topic can be recorded to a file and read back,
+  without code of its own.
+- **Mistakes found at the start.** Two writers for one topic, a misspelled name or
+  a wrong type stop the program with a message that says who did what.
+- **Little to learn.** One trait to implement. No macros, no code generation, no
+  asynchronous runtime.
 
-| You want | |
-|---|---|
-| Several loops at different rates in one program, sharing their latest results | Yes |
-| To swap or restart parts of a program while it runs | Yes |
-| To find out afterwards what happened | Yes |
-| Several processes or machines talking to each other | No. It is one process, though an executor can translate to a network |
-| Guaranteed reaction times | No. The operating system decides who runs when |
-| Thousands of tasks that mostly wait for a network | No. Use an asynchronous runtime |
-| To compute one thing faster on many cores | No. Use a thread pool |
-
-## Getting started
+## A first program
 
 ```toml
 [dependencies]
 aurorus = "0.3"
 ```
 
-It needs Rust 1.95 or later. It is tested on Linux and macOS. One executor that
-writes a topic, and one that waits for it:
+A sensor that writes a temperature 50 times a second, and a display that reacts to
+every one:
 
 ```rust
 use aurorus::{Captain, Executor, Next, Runner, Ticker};
@@ -109,65 +101,74 @@ fn main() {
 }
 ```
 
-[Getting started](documentation/getting_started.md) explains every line of a
-program like this one, and builds it step by step.
+Next, [Getting started](documentation/getting_started.md) builds a program like this
+one step by step, and explains every line.
 
-## The words it uses
+## How fast is it?
 
-| | |
+Measured on a laptop (Intel i5-1334U) that was doing other things as well:
+
+| Operation | Time |
 |---|---|
-| **Executor** | One participant, with its own thread. What you write |
-| **Topic** | A named, typed value that one executor writes and others read |
-| **Stream** | A topic that keeps every value, not just the latest |
-| **Seed** | What a topic holds before it is first written |
-| **Captain** | What all executors share: the topics, and the signal to stop |
-| **Runner** | What owns the executors, and starts and stops them |
-| **Subscription** | An executor's view of a topic, to wait for its next value |
-| **Group** | Executors started and stopped together while the others run |
-| **Orchestrator** | What lets one of several algorithms compute, and switches between them |
-| **Turn** | An algorithm's right to command, from being selected to being deselected |
+| Wake up an executor after a write | typically under 0.2 ms |
+| Read a topic of 1000 `f32` | 3 µs on average |
+| Write it, including making up its values | 13 µs on average |
 
-## Documentation
+These are typical times, and no upper limit: on an ordinary operating system, a
+busy machine may now and then hold up any thread for some milliseconds. That is
+fine for controlling a robot, as long as it is planned for. Give the threads that
+matter a real-time priority if you need to, act only on commands that are
+[fresh](documentation/topics.md#how-old-is-it), and leave the last line of defense,
+such as stopping the motors when nobody commands them, to the hardware.
 
-| Guide | About |
-|---|---|
-| [Getting started](documentation/getting_started.md) | A first program, step by step |
-| [Executors and the runner](documentation/executors.md) | Starting, stopping, Ctrl-C, groups, restarts, and what happens when something fails |
-| [Topics](documentation/topics.md) | The two kinds, what they can hold, how old a value is |
-| [Waiting for topics](documentation/waiting.md) | Subscriptions, timeouts, several topics at once, and when to poll instead |
-| [Interchangeable algorithms](documentation/algorithms.md) | Writing algorithms, selecting them, and what happens on a switch |
-| [Recording and inspecting](documentation/recording.md) | Recording topics, reading them back, looking at them live, the file format |
-| [Testing](documentation/testing.md) | Testing executors and algorithms, reliably |
-| [Design](documentation/design.md) | What it promises and what not, why it is as it is, how it works inside |
-| [Benchmarks](documentation/benchmarks.md) | How long reading and writing takes |
+More in [Benchmarks](documentation/benchmarks.md) and
+[Design](documentation/design.md#what-it-doesnt).
 
-Every public type and method is documented too: `cargo doc --no-deps --open`.
+## Guides
+
+1. [Getting started](documentation/getting_started.md): a first program, step by step
+2. [Executors and the runner](documentation/executors.md): starting, stopping,
+   Ctrl-C, groups, restarts, and what happens when something fails
+3. [Topics](documentation/topics.md): the two kinds, what they can hold, how old a
+   value is
+4. [Waiting for topics](documentation/waiting.md): one or several, with a timeout,
+   and when to poll instead
+5. [Interchangeable algorithms](documentation/algorithms.md): writing them,
+   selecting them, and what happens on a switch
+6. [Recording and inspecting](documentation/recording.md): to a file, back again,
+   and live
+7. [Testing](documentation/testing.md): executors and algorithms, reliably
+8. [Design](documentation/design.md): what it promises, and why it is as it is
+9. [Benchmarks](documentation/benchmarks.md): what they measure
+
+Every public type and method is described on [docs.rs](https://docs.rs/aurorus).
 
 ## Examples
 
-| Example | Shows |
-|---|---|
-| `cargo run --example thermostat` | The program of the first guide. Ends on Ctrl-C |
-| `cargo run --example waiting` | Reacting to a topic the moment it is written |
-| `cargo run --example switching` | Two algorithms swapped while everything runs |
-| `cargo run --example recording` | Recording topics, and reading the file back |
-| `cargo run --release --example benchmark_communication_time` | How long reading and writing a topic takes |
-| `cargo run --release --example benchmark_data_freshness` | How old the data is that a polling reader gets |
+Clone the repository, and run any of them with `cargo run --example <name>`:
 
-## Working on it
+- `thermostat`: the program of the first guide, until Ctrl-C
+- `waiting`: reacting to a topic the moment it is written
+- `switching`: two algorithms swapped while everything runs
+- `recording`: recording topics, and reading the file back
+- `benchmark_communication_time` and `benchmark_data_freshness`, with `--release`
 
-```sh
-cargo test                  # includes the code in this file and in the guides
-cargo clippy --all-targets
-cargo fmt
-```
+## When to use something else
 
-These are what the continuous integration checks, with warnings as errors.
-[Design](documentation/design.md#where-things-are) says what is in which file. A
-change to what the framework does should come with a test, and with a change to
-the guide that describes it.
+- **Several processes or machines** have to talk to each other: this is one
+  process. An executor can translate between topics and a network, though.
+- **Missing a deadline even once** is a disaster: use a hard real-time system.
+- **Thousands of tasks** mostly wait for a network: use an asynchronous runtime.
+- **One computation** should use every core: use a thread pool.
+
+## Contributing
+
+`cargo test` also compiles the code in this file and in the guides. The continuous
+integration checks that, `cargo clippy --all-targets` and `cargo fmt --check`, on
+Linux and macOS, with Rust 1.95 or later. What is in which file is listed in
+[Design](documentation/design.md#where-things-are).
 
 ## License
 
-Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or
-the [MIT license](LICENSE-MIT), at your option.
+Either the [Apache License, Version 2.0](LICENSE-APACHE) or the
+[MIT license](LICENSE-MIT), at your option.

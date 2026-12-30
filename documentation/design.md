@@ -29,10 +29,12 @@ doesn't do.
 
 ## What it doesn't
 
-- **It isn't hard real-time.** The operating system decides who runs, and a
-  thread may be suspended at any time, also while it holds a lock. Usual delays
-  are far below a millisecond, but nothing bounds them. What must not be late
-  belongs on a microcontroller, or needs its own watchdog.
+- **It isn't hard real-time**, though it reacts fast: an executor is typically at
+  work within 0.2 ms of a write. What it can't give is an upper limit. The
+  operating system decides who runs, and may suspend any thread at any time, also
+  while it holds a lock. On a busy machine that can take milliseconds. A real-time
+  priority for the threads that matter, or a kernel made for it, makes that rarer.
+  What must never be late belongs on a microcontroller, or needs its own watchdog.
 - **It is one process.** There is no network. To reach another program, write an
   executor that translates between topics and a socket.
 - **Topics aren't transactions.** Two of them can't be written at once.
