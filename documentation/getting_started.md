@@ -28,7 +28,7 @@ Those are the topics.
 
 ```toml
 [dependencies]
-aurorus = { git = "https://github.com/ubm-driverless/AuRoRus_Core" }
+aurorus = "0.3"
 serde = { version = "1", features = ["derive"] }
 ```
 

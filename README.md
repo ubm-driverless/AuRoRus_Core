@@ -45,7 +45,7 @@ No box knows the others, so any can be replaced, tested or left out by itself.
 
 ```toml
 [dependencies]
-aurorus = { git = "https://github.com/ubm-driverless/AuRoRus_Core" }
+aurorus = "0.3"
 ```
 
 It needs Rust 1.95 or later. It is tested on Linux and macOS. One executor that
