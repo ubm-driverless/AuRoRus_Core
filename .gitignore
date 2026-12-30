@@ -1,0 +1,8 @@
+/target
+
+# Local knowledge graph (graphify) and Claude Code settings
+/graphify-out/
+/.claude/
+
+# Recordings
+*.debug

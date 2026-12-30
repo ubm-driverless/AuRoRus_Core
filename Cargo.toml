@@ -1,0 +1,23 @@
+[package]
+name = "aurorus"
+description = "Threads sharing data through named, typed topics - one writer, many readers - with waiting, recording and algorithms that can be swapped while everything runs"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Enrico Mannocci <enrico.mannocci99@gmail.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ubm-driverless/AuRoRus_Core"
+readme = "README.md"
+keywords = ["robotics", "topics", "pubsub", "threads", "real-time"]
+categories = ["concurrency", "science::robotics"]
+
+[dependencies]
+bincode = { version = "2.0.1", features = ["serde"] }
+# "rc" lets topics carry what is large as a shared `Arc`.
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = "1.0.151"
+time = { version = "0.3", features = ["formatting", "local-offset"] }
+
+# For ending in order - see `signals`.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

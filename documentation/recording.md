@@ -1,0 +1,230 @@
+# Recording and inspecting
+
+Everything the executors tell each other goes through topics. So whoever sees the
+topics sees what the program did. Any topic can be recorded to a file or looked at
+while everything runs, without code of its own.
+
+- [Recording](#recording)
+- [What is recorded](#what-is-recorded)
+- [What can be recorded](#what-can-be-recorded)
+- [Reading it back](#reading-it-back)
+- [Looking at topics live](#looking-at-topics-live)
+- [The file format](#the-file-format)
+
+`cargo run --example recording` records a second, and reads it back.
+
+## Recording
+
+**From the very start**, as a group added to the runner:
+
+```rust,no_run
+use aurorus::{DEBUG_GROUP, DebugRecorder, Runner};
+
+fn record_all(runner: &mut Runner, recorder: &DebugRecorder) -> Result<(), String> {
+    let executor = recorder.begin("session.debug".into(), 100.0)?;
+    runner.add_group(DEBUG_GROUP, vec![executor]);
+    Ok(())
+}
+```
+
+**While everything runs**, from any executor:
+
+```rust,no_run
+use aurorus::{Captain, DebugRecorder};
+
+fn toggle(captain: &Captain, recorder: &DebugRecorder, on: bool) -> Result<(), String> {
+    if on {
+        recorder.start(captain, "session.debug".into(), 100.0)
+    } else {
+        recorder.stop(captain)
+    }
+}
+```
+
+The number is how often, in Hz, it looks for something new. Folders in the path
+are created, and a file that is there already is **overwritten**.
+`DebugFileReader::generated_filename()` makes up a name from the date and time.
+
+- **It needs `Runner::run_until_stopped`**: a recording is a
+  [group](executors.md#starting-and-stopping-parts-of-the-program) of executors.
+- **`stop` returns before the file is complete.** It is once `status()` says
+  `Saved`. If the program ends in order, the file is complete as well. Have it do
+  so on Ctrl-C, with [`on_signals`](executors.md#stopping).
+- **A restart ends it.** Start another.
+- The recorder can be cloned. Every clone is the same recorder, so it can be
+  kept outside the executors, across restarts.
+
+**Only some topics**, or several recordings at a time: give each recorder a group
+of its own.
+
+```rust
+use aurorus::DebugRecorder;
+
+let recorder = DebugRecorder::for_topics(
+    "positions",
+    vec!["position".to_string(), "target".to_string()],
+);
+```
+
+**With a note at the beginning**, e.g. the configuration that was used:
+`start_with` takes `DebugPreamble`s. Each becomes a topic with a single sample at
+time 0. Fill its payload with `debug_format::encode`.
+
+### How it is going
+
+`status()` returns a `DebugStatus`:
+
+| Field | |
+|---|---|
+| `state` | `Idle`, `Recording`, `Saving`, `Saved` or `Failed` |
+| `path`, `frequency_hz`, `duration_s` | What was asked for, and for how long it has run |
+| `samples` | How many values are in the file |
+| `missed_writes` | How many writes were replaced by the next before it looked |
+| `achieved_hz` | How often it really looked, over the last 5 s |
+| `falling_behind` | Whether that is under 80% of what was asked for. It prints a warning as well |
+| `interrupted` | Whether it ended without `stop`: by a restart, or the end of the program. The file is complete all the same |
+| `error` | Why it failed |
+
+## What is recorded
+
+At every look, it writes down the topics that **somebody claimed** and that were
+written since the last one.
+
+- Of a **latest-value topic**, only the latest value. Written faster than the
+  recorder looks, some are missed, and counted. To have them all, look more often,
+  or make it a stream.
+- Of a **stream**, every value, as long as its capacity lasts from one look to
+  the next.
+- **The time is when it was written**, not when the recorder looked. So it is
+  precise however rarely it looks.
+- A latest value written before the recording started is recorded with time 0. It
+  is what held at the start.
+- A topic's **seed** isn't recorded, as nobody wrote it. A topic never written
+  isn't in the file at all.
+- A topic that starts and stops with its group is recorded each time.
+
+Topics that don't change cost nothing. Encoding happens on the recorder's thread,
+so writers don't wait for the file. All they may wait for is a copy, or for a
+stream the copy of all new values: put large values in an `Arc`.
+
+## What can be recorded
+
+Values are written with [bincode](https://docs.rs/bincode), which is small and
+fast, but doesn't write down how a type is made up. Some of what serde can do
+doesn't go with that:
+
+| In a topic's type | |
+|---|---|
+| `#[serde(flatten)]` | **Can't be encoded: the recorder panics** |
+| `#[serde(untagged)]`, `#[serde(tag = "...")]` | Recorded, but can't be decoded |
+| `#[serde(skip_serializing_if = "...")]` | Recorded, but can't be decoded once it skipped something |
+| `serde_json::Value` | Recorded, but can't be decoded |
+
+Plain structs, tuples, enums, collections, `Option` and `Arc` are fine. A type
+that JSON needs in another form is best turned into it where the JSON is made.
+
+**Decoding takes the type as it was.** A field added, removed or moved since, and
+old files can't be read with the new type, or worse, are read wrongly. Keep the
+version of the program with the file, or the old type in the code.
+
+## Reading it back
+
+```rust,no_run
+use aurorus::debug_format::DebugFileReader;
+use std::error::Error;
+use std::path::Path;
+
+/// Every value of `topic`, and how many seconds into the recording it was written.
+fn read(path: &Path, topic: &str) -> Result<Vec<(f64, f64)>, Box<dyn Error>> {
+    // The others' samples are skipped, and don't take up memory.
+    let recording = DebugFileReader::open_topics(path, &|name| name == topic)?;
+    let mut values = Vec::new();
+    for sample in &recording.samples {
+        values.push((sample.timestamp_us as f64 / 1e6, sample.decode::<f64>()?));
+    }
+    Ok(values)
+}
+```
+
+| | |
+|---|---|
+| `DebugFileReader::open(path)` | Reads everything into memory |
+| `DebugFileReader::open_topics(path, keep)` | Only the topics `keep` returns `true` for |
+| `recording.topics` | Each topic's name and its writer's. `topics[sample.topic_id]` is whose a sample is |
+| `recording.samples` | In the order they were recorded |
+| `sample.timestamp_us` | When it was written, in microseconds since the start |
+| `recording.session_start_unix_micros` | When that was, on the same [clock](topics.md#time) as the topics' stamps |
+| `sample.decode::<T>()` | The value |
+
+The samples of one topic are in the order of their times. Those of different
+topics may be slightly out of order: sort them by `timestamp_us` to replay
+everything as it happened.
+
+**A file cut short is still good**, up to where it was cut. If the
+process is killed, about the last second is missing. If the power goes, it may be
+more, as the system writes to the disk when it likes. For the same reason, `open`
+doesn't complain about a damaged record: it stops there.
+
+## Looking at topics live
+
+`Captain::debug_topics_snapshot` returns every topic there is, whatever its type,
+for a user interface that shows them all:
+
+```rust,no_run
+use aurorus::Captain;
+
+fn print_all(captain: &Captain) {
+    for (name, topic) in captain.debug_topics_snapshot() {
+        let writer = topic.writer().map(|id| captain.name_of(id));
+        let (value, meta) = topic.read_json(10_000);
+        match value {
+            Some(json) => println!("{name} by {writer:?}, {}: {json}", meta.write_count),
+            None => println!("{name}: nothing yet, or too large to show"),
+        }
+    }
+}
+```
+
+`read_json` gives up as soon as the JSON takes more than the given bytes, so a
+huge value costs little. It is also `None` for what JSON can't express, such as a
+map whose keys aren't strings. JSON has no infinity nor NaN: they become `null`.
+
+To tell whether something changed since the last look, compare
+`(captain.epoch(), meta.write_count)`. The count alone starts over on a restart.
+
+`Runner::activate_verbose` prints a line about every topic registered, and every
+executor and group started or stopped.
+
+## The file format
+
+For reading a recording without this crate. All numbers are little-endian.
+
+**Header**, 29 bytes:
+
+| Bytes | Type | |
+|---|---|---|
+| 4 | | `ADBG` |
+| 1 | `u8` | Version of the format: 1 |
+| 8 | `f64` | How often the recorder looked, in Hz |
+| 16 | `u128` | When the recording started, in microseconds since 1970 |
+
+**Records** follow until the end of the file. There is no index. Each starts with
+one byte that says what it is.
+
+`0x01`, a topic, before its first sample:
+
+| Type | |
+|---|---|
+| `u16` | Its id, counting up from 0 |
+| `u16`, then as many bytes | Its name, in UTF-8 |
+| `u16`, then as many bytes | Its writer's name, in UTF-8 |
+
+`0x02`, a sample:
+
+| Type | |
+|---|---|
+| `u16` | The topic's id |
+| `u64` | When it was written, in microseconds since the recording started |
+| `u32`, then as many bytes | The value, encoded with bincode 2 in its standard configuration |
+
+`DebugFileWriter` writes such a file by hand, e.g. to convert other data to it.
