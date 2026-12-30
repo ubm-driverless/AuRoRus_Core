@@ -138,22 +138,20 @@ mod tests {
         );
     }
 
+    /// Looks at the deadlines and not at how long waiting for them takes, which
+    /// is up to how busy the machine is.
     #[test]
     fn a_long_stall_does_not_replay_every_missed_tick() {
-        let mut ticker = Ticker::new(1000.0);
-        // Miss ~50 ticks in one go.
-        thread::sleep(Duration::from_millis(50));
+        let interval = Duration::from_millis(100);
+        let mut ticker = Ticker::from_interval(interval);
+        ticker.next_tick -= 50 * interval;
 
-        // Catching up would return instantly ~50 times over; re-basing means
-        // the very next wait is a normal-length one.
-        ticker.wait();
-        let start = Instant::now();
-        ticker.wait();
-        assert!(
-            start.elapsed() >= Duration::from_micros(500),
-            "expected a full period after re-basing, waited {:?}",
-            start.elapsed()
-        );
+        // Catching up would give 50 deadlines in the past; re-basing means the
+        // very next one is a whole period away, and so on from there.
+        let now = Instant::now();
+        let next = ticker.advance();
+        assert!(next >= now + interval);
+        assert_eq!(ticker.advance(), next + interval);
     }
 
     #[test]
