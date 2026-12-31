@@ -40,6 +40,15 @@ impl StopHandle {
     }
 }
 
+/// Notes that an executor stopped, however it did.
+struct Stopping<'a>(&'a Captain, u16);
+
+impl Drop for Stopping<'_> {
+    fn drop(&mut self) {
+        self.0.note_stopped(self.1);
+    }
+}
+
 /// Repeats a [`Runner::register_topic`] on the new [`Captain`] of a restart.
 type TopicRegistration = Box<dyn Fn(&Captain) + Send + Sync>;
 
@@ -196,6 +205,7 @@ impl Runner {
         for (id, executor) in &mut starting {
             executor.init(*id);
             self.captain.set_name(*id, executor.name());
+            let _acting = self.captain.act_as(*id);
             executor.claim_writing_topics(&self.captain);
         }
         for (id, mut executor) in starting {
@@ -203,6 +213,8 @@ impl Runner {
             let thread = thread::Builder::new()
                 .name(executor.name())
                 .spawn(move || {
+                    let _stopping = Stopping(&captain, id);
+                    let _acting = captain.act_as(id);
                     executor.run(&captain);
                     executor
                 })

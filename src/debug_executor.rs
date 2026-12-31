@@ -10,11 +10,13 @@
 //! recording and a mapping session) can run at the same time.
 
 use crate::captain::Captain;
-use crate::debug_format::DebugFileWriter;
+use crate::debug_format::{DebugFileWriter, Link, TopicDetails};
 use crate::debug_topic::DebugTopic;
 use crate::executor::Executor;
+use crate::graph::Role;
 use crate::rate::Ticker;
-use std::collections::HashMap;
+use crate::structure::Structure;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -315,11 +317,10 @@ impl DebugExecutor {
         println!("recording debug session to {:?}", self.path);
         for preamble in &self.preamble {
             let topic_id = file.topic_id(&preamble.topic, &preamble.writer)?;
-            file.write_sample(topic_id, 0, &preamble.payload)?;
+            file.write_sample(topic_id, 0, 0, &preamble.payload)?;
         }
 
-        // The `write_count` each topic was last recorded at.
-        let mut recorded: HashMap<String, u64> = HashMap::new();
+        let mut recorded = Recorded::default();
         let mut ticker = Ticker::new(self.frequency_hz);
         let mut pace = Pace::new(self.frequency_hz);
         // When a seed found now is said to be from: what is there at the first
@@ -328,10 +329,16 @@ impl DebugExecutor {
         let mut seeds_at_us = 0;
         while captain.is_running(self.id) {
             for (name, topic) in captain.debug_topics_snapshot() {
-                let is_wanted = self.topics.as_ref().is_none_or(|only| only.contains(&name));
-                if let Some(writer) = topic.writer()
-                    && is_wanted
-                {
+                if !self.wants(&name) {
+                    continue;
+                }
+                if !recorded.structures.contains_key(&name) {
+                    let mut structure = Structure::default();
+                    topic.learn_latest(&mut structure);
+                    write_details(&mut file, &name, &*topic, &structure)?;
+                    recorded.structures.insert(name.clone(), structure);
+                }
+                if let Some(writer) = topic.writer() {
                     let writer = captain.name_of(writer);
                     self.record_topic(
                         &mut file,
@@ -343,6 +350,7 @@ impl DebugExecutor {
                     )?;
                 }
             }
+            self.record_graph(&mut file, captain, &mut recorded)?;
             file.maybe_flush()?;
             ticker.wait();
             let now_us = u128::from(crate::clock::now_unix_us());
@@ -354,7 +362,63 @@ impl DebugExecutor {
                 });
             }
         }
+        // Who stopped by itself since the last look.
+        self.record_graph(&mut file, captain, &mut recorded)?;
         file.flush()
+    }
+
+    fn wants(&self, topic: &str) -> bool {
+        self.topics
+            .as_ref()
+            .is_none_or(|only| only.iter().any(|name| name == topic))
+    }
+
+    /// Records who started, stopped, or asked for a topic since last time.
+    fn record_graph(
+        &self,
+        file: &mut DebugFileWriter,
+        captain: &Captain,
+        recorded: &mut Recorded,
+    ) -> io::Result<()> {
+        let Some(notes) = captain.graph_news(&mut recorded.graph_version) else {
+            return Ok(());
+        };
+        let start_us = file.session_start_unix_micros();
+        let elapsed_us = |at_us: u64| u128::from(at_us).saturating_sub(start_us) as u64;
+        for (&id, life) in &notes.executors {
+            // Whoever stopped before the recording started may have left a topic
+            // that others still read, unless it was forgotten.
+            let was_over = life.is_forgotten
+                && life
+                    .stopped_us
+                    .is_some_and(|stopped_us| u128::from(stopped_us) < start_us);
+            if id == self.id || (was_over && !recorded.started.contains(&id)) {
+                continue;
+            }
+            if recorded.started.insert(id) {
+                file.write_started(id, elapsed_us(life.started_us), &life.name)?;
+            }
+            if let Some(stopped_us) = life.stopped_us
+                && recorded.stopped.insert(id)
+            {
+                file.write_stopped(id, elapsed_us(stopped_us))?;
+            }
+        }
+        for (key, &since_us) in &notes.links {
+            let (executor_id, topic, role) = key;
+            let is_recorded = recorded.links.contains(key);
+            if is_recorded || !self.wants(topic) || !recorded.started.contains(executor_id) {
+                continue;
+            }
+            file.write_link(&Link {
+                executor_id: *executor_id,
+                topic: topic.clone(),
+                role: *role,
+                since_us: elapsed_us(since_us),
+            })?;
+            recorded.links.insert(key.clone());
+        }
+        Ok(())
     }
 
     /// Records what was written to one topic since last time.
@@ -365,19 +429,25 @@ impl DebugExecutor {
         writer: &str,
         topic: &dyn DebugTopic,
         seeds_at_us: u64,
-        recorded: &mut HashMap<String, u64>,
+        recorded: &mut Recorded,
     ) -> io::Result<()> {
         let count = topic.meta().write_count;
         // One that counts less than before is a new topic of the same name,
         // e.g. of a group stopped and started again.
-        let last = recorded.get(name).copied().filter(|&last| last <= count);
+        let last = recorded.counts.get(name).copied();
+        let last = last.filter(|&last| last <= count);
+        let structure = recorded.structures.entry(name.to_string()).or_default();
         if last.is_none()
             && self.seeds_of.iter().any(|topic| topic == name)
             && let Some(seed) = topic.read_encoded_seed()
         {
+            // Usually known by now, unless the topic is a new one.
+            if topic.learn_latest(structure) {
+                write_details(file, name, topic, structure)?;
+            }
             let topic_id = file.topic_id(name, writer)?;
-            file.write_sample(topic_id, seeds_at_us, &seed)?;
-            recorded.insert(name.to_string(), 0);
+            file.write_sample(topic_id, seeds_at_us, 0, &seed)?;
+            recorded.counts.insert(name.to_string(), 0);
             self.recorder.update(|status| status.samples += 1);
             return Ok(());
         }
@@ -388,14 +458,19 @@ impl DebugExecutor {
         let started_us = file.session_start_unix_micros();
         let topic_id = file.topic_id(name, writer)?;
         let mut previous = last;
-        for (payload, meta) in topic.read_encoded_since(last.unwrap_or(0)) {
+        let (values, is_new) = topic.read_and_learn_since(last.unwrap_or(0), structure);
+        // Before the values that need it.
+        if is_new {
+            write_details(file, name, topic, structure)?;
+        }
+        for (payload, meta) in values {
             let written_us = u128::from(meta.written_at_unix_us);
             // A latest value from before the recording still held when it
             // started; a stream's was over by then.
             let is_over = topic.is_stream() && written_us < started_us;
             if !is_over {
                 let elapsed_us = written_us.saturating_sub(started_us) as u64;
-                file.write_sample(topic_id, elapsed_us, &payload)?;
+                file.write_sample(topic_id, elapsed_us, meta.write_count, &payload)?;
             }
             // What came before the first one seen isn't missed.
             let missed = previous.map_or(0, |count| meta.write_count.saturating_sub(count + 1));
@@ -405,9 +480,38 @@ impl DebugExecutor {
                 status.missed_writes += missed;
             });
         }
-        recorded.extend(previous.map(|count| (name.to_string(), count)));
+        let count = previous.map(|count| (name.to_string(), count));
+        recorded.counts.extend(count);
         Ok(())
     }
+}
+
+/// What is in the file already.
+#[derive(Default)]
+struct Recorded {
+    /// The `write_count` each topic was last recorded at.
+    counts: HashMap<String, u64>,
+    /// How the values of each topic are made up, as far as known.
+    structures: HashMap<String, Structure>,
+    /// The executors whose start and whose stop are recorded.
+    started: HashSet<u16>,
+    stopped: HashSet<u16>,
+    links: BTreeSet<(u16, String, Role)>,
+    /// See [`Captain::graph_news`].
+    graph_version: u64,
+}
+
+fn write_details(
+    file: &mut DebugFileWriter,
+    name: &str,
+    topic: &dyn DebugTopic,
+    structure: &Structure,
+) -> io::Result<()> {
+    let details = TopicDetails {
+        is_stream: topic.is_stream(),
+        structure: structure.clone(),
+    };
+    file.write_details(name, &details)
 }
 
 /// Measures the rate achieved, over one [`RATE_WINDOW`] after the other.

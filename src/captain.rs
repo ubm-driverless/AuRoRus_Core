@@ -4,6 +4,7 @@
 use crate::attention::{Attention, RunFlags};
 use crate::debug_topic::DebugTopic;
 use crate::executor::Executor;
+use crate::graph::{Acting, Graph, Notes, Role};
 use crate::log::{self, LogColor};
 use crate::stream::StreamTopic;
 use crate::subscription::{StreamSubscription, Subscription};
@@ -55,7 +56,7 @@ pub struct Captain {
     flags: Arc<RunFlags>,
     /// What wakes each executor that ever waited for something, by id.
     attentions: Mutex<HashMap<u16, Arc<Attention>>>,
-    names: Mutex<HashMap<u16, String>>,
+    graph: Graph,
     verbose: AtomicBool,
     restart_requested: AtomicBool,
     epoch: u64,
@@ -73,7 +74,7 @@ impl Captain {
             topics: RwLock::default(),
             flags: Arc::new(RunFlags::new()),
             attentions: Mutex::default(),
-            names: Mutex::default(),
+            graph: Graph::default(),
             verbose: AtomicBool::new(false),
             restart_requested: AtomicBool::new(false),
             epoch: next_epoch(),
@@ -150,6 +151,7 @@ impl Captain {
                     .unwrap_or_default(),
             ));
         }
+        self.graph.link(executor_id, name, Role::Writer);
         topic
     }
 
@@ -199,11 +201,33 @@ impl Captain {
     }
 
     /// The topic `name`. Ends the process if there is none of `T`.
+    ///
+    /// On an executor's own thread, recordings note that it reads the topic,
+    /// unless it is the writer. They don't on a thread that it started itself.
     pub fn topic<T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static>(
         &self,
         name: &str,
     ) -> Arc<RwLockTopic<T>> {
-        self.try_topic(name).unwrap_or_else(|| {
+        let topic = self.expect_topic(name);
+        self.note_reader(name, &*topic);
+        topic
+    }
+
+    /// Notes that whoever this thread works for asked for `topic`.
+    fn note_reader(&self, name: &str, topic: &dyn DebugTopic) {
+        if let Some(id) = Acting::current(self.epoch)
+            && topic.writer() != Some(id)
+        {
+            self.graph.link(id, name, Role::Reader);
+        }
+    }
+
+    /// The topic `name`. Ends the process if there is none of `T`.
+    fn expect_topic<T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static>(
+        &self,
+        name: &str,
+    ) -> Arc<RwLockTopic<T>> {
+        self.find(name).unwrap_or_else(|| {
             let what = if self.topics.read().unwrap().contains_key(name) {
                 "it is registered with another type"
             } else {
@@ -223,7 +247,9 @@ impl Captain {
         &self,
         name: &str,
     ) -> Option<Arc<RwLockTopic<T>>> {
-        self.find(name)
+        let topic = self.find::<RwLockTopic<T>>(name)?;
+        self.note_reader(name, &*topic);
+        Some(topic)
     }
 
     /// Subscribes the executor `executor_id` - the caller's own id - to the
@@ -234,7 +260,9 @@ impl Captain {
         name: &str,
         executor_id: u16,
     ) -> Subscription<T> {
-        Subscription::new(self.topic(name), self.attention(executor_id))
+        let topic = self.expect_topic(name);
+        self.graph.link(executor_id, name, Role::Reader);
+        Subscription::new(topic, self.attention(executor_id))
     }
 
     /// [`subscribe`](Self::subscribe), or `None` if there is no such topic of
@@ -244,7 +272,8 @@ impl Captain {
         name: &str,
         executor_id: u16,
     ) -> Option<Subscription<T>> {
-        let topic = self.try_topic(name)?;
+        let topic = self.find(name)?;
+        self.graph.link(executor_id, name, Role::Reader);
         Some(Subscription::new(topic, self.attention(executor_id)))
     }
 
@@ -257,6 +286,7 @@ impl Captain {
         executor_id: u16,
     ) -> Option<StreamSubscription<T>> {
         let topic = self.find(name)?;
+        self.graph.link(executor_id, name, Role::Reader);
         Some(StreamSubscription::new(topic, self.attention(executor_id)))
     }
 
@@ -276,16 +306,13 @@ impl Captain {
     /// Notes what the executor `id` is called, for [`name_of`](Self::name_of).
     /// The [`crate::Runner`] does so for all of its own.
     pub fn set_name(&self, id: u16, name: String) {
-        self.names.lock().unwrap().insert(id, name);
+        self.graph.name(id, name);
     }
 
     /// What the executor `id` is called.
     pub fn name_of(&self, id: u16) -> String {
-        self.names
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
+        self.graph
+            .name_of(id)
             .unwrap_or_else(|| format!("executor {id}"))
     }
 
@@ -367,6 +394,7 @@ impl Captain {
     /// Forgets everything about the executors `ids`, which have finished for
     /// good - including the topics they wrote.
     pub(crate) fn forget_executors(&self, ids: &[u16]) {
+        self.graph.forgotten(ids);
         self.attentions
             .lock()
             .unwrap()
@@ -375,6 +403,23 @@ impl Captain {
             .write()
             .unwrap()
             .retain(|_, topic| topic.writer().is_none_or(|writer| !ids.contains(&writer)));
+    }
+
+    /// Has this thread work for the executor `id`, as long as what is returned
+    /// exists.
+    pub(crate) fn act_as(&self, id: u16) -> Acting {
+        Acting::new(self.epoch, id)
+    }
+
+    /// Notes that the executor `id` returned, or panicked.
+    pub(crate) fn note_stopped(&self, id: u16) {
+        self.graph.stopped(id);
+    }
+
+    /// Who is there and who asked for which topic, if anything changed since
+    /// `version`, which becomes the current one. To start with, it is 0.
+    pub(crate) fn graph_news(&self, version: &mut u64) -> Option<Notes> {
+        self.graph.news(version)
     }
 
     /// What wakes the executor `id`.

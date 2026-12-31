@@ -55,12 +55,14 @@ mod debug_executor;
 pub mod debug_format;
 mod debug_topic;
 mod executor;
+mod graph;
 mod log;
 mod orchestrator;
 mod rate;
 mod runner;
 pub mod signals;
 mod stream;
+mod structure;
 mod subscription;
 mod topic;
 
@@ -71,6 +73,7 @@ pub use debug_executor::{
 };
 pub use debug_topic::DebugTopic;
 pub use executor::Executor;
+pub use graph::Role;
 pub use orchestrator::{
     AlgorithmStatus, Orchestrator, OrchestratorStatus, Selection, Switch, command_topic,
     report_topic, selection_topic, status_topic,
@@ -78,5 +81,6 @@ pub use orchestrator::{
 pub use rate::Ticker;
 pub use runner::{Runner, StopHandle};
 pub use stream::{StreamBatch, StreamTopic};
+pub use structure::{Field, Structure, Value};
 pub use subscription::{Awaited, Next, StreamSubscription, Subscription, wait_any};
 pub use topic::{RwLockTopic, Stamped, TopicError, WriteMeta};

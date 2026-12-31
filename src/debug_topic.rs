@@ -3,6 +3,7 @@
 
 use crate::debug_format::encode;
 use crate::stream::StreamTopic;
+use crate::structure::Structure;
 use crate::topic::{RwLockTopic, WriteMeta};
 use serde::Serialize;
 use std::any::Any;
@@ -25,6 +26,18 @@ pub trait DebugTopic: Any + Send + Sync {
     /// [`encode`] encodes it: of a stream, everything still held; otherwise
     /// only the latest value.
     fn read_encoded_since(&self, write_count: u64) -> Vec<(Vec<u8>, WriteMeta)>;
+
+    /// [`read_encoded_since`](Self::read_encoded_since), adding to `structure`
+    /// what the values tell. Also returns whether that was anything new.
+    fn read_and_learn_since(
+        &self,
+        write_count: u64,
+        structure: &mut Structure,
+    ) -> (Vec<(Vec<u8>, WriteMeta)>, bool);
+
+    /// Adds to `structure` what the latest value tells, or the seed. Returns
+    /// whether that was anything new.
+    fn learn_latest(&self, structure: &mut Structure) -> bool;
 
     /// The value the topic was registered with, as [`encode`] encodes it, while
     /// nobody has written another. `None` from then on, and of a [`StreamTopic`],
@@ -50,6 +63,22 @@ impl<T: Clone + Send + Sync + Serialize + 'static> DebugTopic for RwLockTopic<T>
 
     fn is_stream(&self) -> bool {
         false
+    }
+
+    fn read_and_learn_since(
+        &self,
+        write_count: u64,
+        structure: &mut Structure,
+    ) -> (Vec<(Vec<u8>, WriteMeta)>, bool) {
+        let Some(latest) = self.read_newer(write_count) else {
+            return (Vec::new(), false);
+        };
+        let is_new = structure.learn(&latest.value);
+        (vec![(encode(&latest.value), latest.meta)], is_new)
+    }
+
+    fn learn_latest(&self, structure: &mut Structure) -> bool {
+        structure.learn(&self.read().value)
     }
 
     fn read_encoded_since(&self, write_count: u64) -> Vec<(Vec<u8>, WriteMeta)> {
@@ -85,6 +114,29 @@ impl<T: Clone + Send + Sync + Serialize + 'static> DebugTopic for StreamTopic<T>
 
     fn is_stream(&self) -> bool {
         true
+    }
+
+    fn read_and_learn_since(
+        &self,
+        write_count: u64,
+        structure: &mut Structure,
+    ) -> (Vec<(Vec<u8>, WriteMeta)>, bool) {
+        let mut is_new = false;
+        let encoded = self
+            .since(write_count)
+            .values
+            .iter()
+            .map(|stamped| {
+                is_new |= structure.learn(&stamped.value);
+                (encode(&stamped.value), stamped.meta)
+            })
+            .collect();
+        (encoded, is_new)
+    }
+
+    fn learn_latest(&self, structure: &mut Structure) -> bool {
+        self.latest()
+            .is_some_and(|latest| structure.learn(&latest.value))
     }
 
     fn read_encoded_since(&self, write_count: u64) -> Vec<(Vec<u8>, WriteMeta)> {

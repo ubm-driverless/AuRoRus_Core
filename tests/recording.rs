@@ -2,7 +2,9 @@
 //! over.
 
 use aurorus::debug_format::DebugFileReader;
-use aurorus::{Captain, DebugRecorder, Executor, Next, Runner, Ticker};
+use aurorus::{
+    Captain, DebugRecorder, Executor, Field, Next, Role, Runner, Structure, Ticker, Value,
+};
 use std::any::Any;
 use std::time::Duration;
 
@@ -284,4 +286,157 @@ fn what_replaces_a_seed_is_recorded_after_it() {
         panic!("{samples:?}");
     };
     assert!(written_us > 0);
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Pose {
+    x_m: f64,
+    label: Option<String>,
+}
+
+/// Writes the topic "pose" `writes` times, and claims "silent" without ever
+/// writing it.
+struct Localizer {
+    id: u16,
+    writes: u32,
+}
+
+impl Executor for Localizer {
+    fn init(&mut self, id: u16) {
+        self.id = id;
+    }
+    fn claim_writing_topics(&mut self, captain: &Captain) {
+        let seed = || Pose {
+            x_m: 0.0,
+            label: None,
+        };
+        captain.claim_writer("pose", self.id, seed);
+        captain.claim_writer("silent", self.id, || 0_u8);
+    }
+    fn run(&mut self, captain: &Captain) {
+        // Its own: doesn't make it a reader.
+        let pose = captain.topic::<Pose>("pose");
+        for i in 1..=self.writes {
+            let label = (i == self.writes).then(|| "last".to_string());
+            let x_m = f64::from(i);
+            pose.write(self.id, Pose { x_m, label }).unwrap();
+        }
+    }
+    fn name(&self) -> String {
+        "Localizer".to_string()
+    }
+    fn fresh(&self) -> Box<dyn Executor> {
+        unreachable!("never restarted")
+    }
+}
+
+/// Only reads: "pose" by asking for it, "silent" by subscribing.
+struct Display {
+    id: u16,
+}
+
+impl Executor for Display {
+    fn init(&mut self, id: u16) {
+        self.id = id;
+    }
+    fn run(&mut self, captain: &Captain) {
+        let _pose = captain.topic::<Pose>("pose");
+        let mut silent = captain.subscribe::<u8>("silent", self.id);
+        assert!(captain.try_topic::<u8>("no such topic").is_none());
+        silent.next(Duration::from_millis(150));
+        captain.stop();
+    }
+    fn name(&self) -> String {
+        "Display".to_string()
+    }
+    fn fresh(&self) -> Box<dyn Executor> {
+        unreachable!("never restarted")
+    }
+}
+
+/// Records a [`Localizer`] and a [`Display`].
+fn record_display(recorder: DebugRecorder, name: &str) -> DebugFileReader {
+    let path = std::env::temp_dir().join(format!("aurorus_{name}_{}.debug", std::process::id()));
+    let mut runner = Runner::new();
+    runner.add_executor(Localizer { id: 0, writes: 5 }.boxed());
+    runner.add_executor(Display { id: 0 }.boxed());
+    // 10 times a second: the first look may come before the writes, or after.
+    runner.add_group("debug", vec![recorder.begin(path.clone(), 10.0).unwrap()]);
+    runner.run_until_stopped();
+    let recording = DebugFileReader::open(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    recording
+}
+
+/// Who has to do with what, by name.
+fn links(recording: &DebugFileReader) -> Vec<(&str, Role, &str)> {
+    let name = |id| {
+        let executor = recording.executors.iter().find(|it| it.id == id);
+        executor.unwrap().name.as_str()
+    };
+    let mut links: Vec<_> = recording
+        .links
+        .iter()
+        .map(|link| (name(link.executor_id), link.role, link.topic.as_str()))
+        .collect();
+    links.sort();
+    links
+}
+
+#[test]
+fn a_recording_tells_who_reads_what() {
+    let recording = record_display(DebugRecorder::new(), "links");
+    assert_eq!(
+        links(&recording),
+        [
+            ("Display", Role::Reader, "pose"),
+            ("Display", Role::Reader, "silent"),
+            ("Localizer", Role::Writer, "pose"),
+            ("Localizer", Role::Writer, "silent"),
+        ]
+    );
+    let names: Vec<_> = recording.executors.iter().map(|it| &it.name).collect();
+    assert_eq!(names, ["Localizer", "Display"], "not the recorder");
+    let localizer = &recording.executors[0];
+    assert!(localizer.stopped_us.is_some(), "it returned by itself");
+
+    let only = DebugRecorder::for_topics("debug", vec!["silent".to_string()]);
+    let recording = record_display(only, "some_links");
+    assert!(recording.links.iter().all(|link| link.topic == "silent"));
+    assert_eq!(recording.links.len(), 2);
+    assert!(recording.details.keys().eq(["silent"]));
+}
+
+#[test]
+fn a_recording_is_read_without_its_types() {
+    let recording = record_display(DebugRecorder::new(), "structure");
+    let field = |name: &str, structure| Field {
+        name: name.to_string(),
+        structure,
+    };
+    let pose = &recording.details["pose"];
+    assert_eq!(
+        pose.structure,
+        Structure::Struct {
+            name: "Pose".to_string(),
+            fields: vec![
+                field("x_m", Structure::F64),
+                field("label", Structure::Option(Box::new(Structure::String))),
+            ],
+        }
+    );
+    assert!(!pose.is_stream);
+    // Known from its seed.
+    assert_eq!(recording.details["silent"].structure, Structure::U8);
+
+    let last = recording.samples.last().unwrap();
+    assert_eq!(last.write_count, 5);
+    let label = Value::String("last".to_string());
+    assert_eq!(
+        last.decode_with(&pose.structure),
+        Ok(Value::Items(vec![
+            Value::F64(5.0),
+            Value::Option(Some(Box::new(label))),
+        ]))
+    );
 }

@@ -6,12 +6,14 @@ while everything runs, without code of its own.
 
 - [Recording](#recording)
 - [What is recorded](#what-is-recorded)
+- [Who writes and reads what](#who-writes-and-reads-what)
 - [What can be recorded](#what-can-be-recorded)
 - [Reading it back](#reading-it-back)
 - [Looking at topics live](#looking-at-topics-live)
 - [The file format](#the-file-format)
 
-`cargo run --example recording` records a second, and reads it back.
+`cargo run --example recording` records a second, and reads it back. To watch a
+recording in the browser, see [viewing](viewing.md).
 
 ## Recording
 
@@ -127,7 +129,7 @@ written since the last one.
 - A latest value written before the recording started is recorded with time 0. It
   is what held at the start.
 - A topic's **seed** isn't recorded, as nobody wrote it. A topic never written
-  isn't in the file at all. If asked for by `with_seeds_of` it is, with time 0, or for a topic
+  has no samples in the file. If asked for by `with_seeds_of` it is, with time 0, or for a topic
   that appears later, when the recorder first saw it. A seed that was replaced
   before the recorder looked isn't.
 - A topic that starts and stops with its group is recorded each time.
@@ -135,6 +137,31 @@ written since the last one.
 Topics that don't change cost nothing. Encoding happens on the recorder's thread,
 so writers don't wait for the file. All they may wait for is a copy, or for a
 stream the copy of all new values: put large values in an `Arc`.
+
+## Who writes and reads what
+
+A recording also holds, without being asked:
+
+- **the executors** that ran, and when they started and stopped, but for the
+  recorder itself;
+- **which topics each writes**, because it claimed them;
+- **which topics each reads**, because it subscribed to them or got them with
+  `captain.topic` or `try_topic`;
+- **how each topic's values are made up**: the names and types of their fields, also
+  of a topic never written, from its seed.
+
+That an executor reads a topic means that it asked for it, not that it looked at any
+value. Not noticed are:
+
+- a `captain.topic` on a thread that an executor started itself. `subscribe` is, as
+  it is told the executor's id;
+- who looks at everything with `debug_topics_snapshot`.
+
+What a value doesn't show isn't known: the content of a list that was always empty, or
+an enum's variant that never came up. A preamble has no such description.
+
+Finding it out takes the recorder a moment for every value: about 1 ms for 1 MB of
+bytes, 4 ms for a list of 100,000 small structs. Writers don't wait for it.
 
 ## What can be recorded
 
@@ -179,11 +206,39 @@ fn read(path: &Path, topic: &str) -> Result<Vec<(f64, f64)>, Box<dyn Error>> {
 |---|---|
 | `DebugFileReader::open(path)` | Reads everything into memory |
 | `DebugFileReader::open_topics(path, keep)` | Only the topics `keep` returns `true` for |
-| `recording.topics` | Each topic's name and its writer's. `topics[sample.topic_id]` is whose a sample is |
+| `recording.topics` | The name of each topic that has samples, and its writer's. `topics[sample.topic_id]` is whose a sample is |
 | `recording.samples` | In the order they were recorded |
 | `sample.timestamp_us` | When it was written, in microseconds since the start |
 | `recording.session_start_unix_micros` | When that was, on the same [clock](topics.md#time) as the topics' stamps |
+| `sample.write_count` | Which write of its topic it was. Where it jumps, some were missed |
 | `sample.decode::<T>()` | The value |
+| `recording.executors` | Who ran, from when to when |
+| `recording.links` | [Who writes and reads what](#who-writes-and-reads-what) |
+| `recording.details` | By topic: whether it is a stream, and how its values are made up |
+| `sample.decode_with(&structure)` | The value, without its type |
+
+**Without the types**, e.g. in a tool for any recording:
+
+```rust,no_run
+use aurorus::debug_format::DebugFileReader;
+use std::error::Error;
+use std::path::Path;
+
+fn print_all(path: &Path) -> Result<(), Box<dyn Error>> {
+    let recording = DebugFileReader::open(path)?;
+    for sample in &recording.samples {
+        let name = &recording.topics[usize::from(sample.topic_id)].name;
+        if let Some(details) = recording.details.get(name) {
+            // The names of the fields are in `details.structure`.
+            println!("{name}: {:?}", sample.decode_with(&details.structure));
+        }
+    }
+    Ok(())
+}
+```
+
+It is an error for the types that [can't be decoded](#what-can-be-recorded), as soon
+as two values are made up differently.
 
 The samples of one topic are in the order of their times. Those of different
 topics may be slightly out of order: sort them by `timestamp_us` to replay
@@ -233,27 +288,73 @@ For reading a recording without this crate. All numbers are little-endian.
 | Bytes | Type | |
 |---|---|---|
 | 4 | | `ADBG` |
-| 1 | `u8` | Version of the format: 1 |
+| 1 | `u8` | Version of the format: 2 |
 | 8 | `f64` | How often the recorder looked, in Hz |
 | 16 | `u128` | When the recording started, in microseconds since 1970 |
 
-**Records** follow until the end of the file. There is no index. Each starts with
-one byte that says what it is.
+**Records** follow until the end of the file. There is no index. Each is
+
+| Type | |
+|---|---|
+| `u8` | What it is |
+| `u32`, then as many bytes | Its body. Skip it if you don't know what it is |
+
+In a body, a text is a `u16` and then as many bytes of UTF-8. A time is a `u64`, in
+microseconds since the recording started.
 
 `0x01`, a topic, before its first sample:
 
 | Type | |
 |---|---|
 | `u16` | Its id, counting up from 0 |
-| `u16`, then as many bytes | Its name, in UTF-8 |
-| `u16`, then as many bytes | Its writer's name, in UTF-8 |
+| text | Its name |
+| text | Its writer's name |
 
 `0x02`, a sample:
 
 | Type | |
 |---|---|
 | `u16` | The topic's id |
-| `u64` | When it was written, in microseconds since the recording started |
-| `u32`, then as many bytes | The value, encoded with bincode 2 in its standard configuration |
+| time | When it was written |
+| `u64` | Which write of its topic it was, counting from 1. 0 for a seed or a preamble |
+| the rest | The value, encoded with bincode 2 in its standard configuration |
+
+`0x03`, an executor that started:
+
+| Type | |
+|---|---|
+| `u16` | Its id |
+| time | When. 0 if before the recording |
+| text | Its name |
+
+`0x04`, an executor that stopped:
+
+| Type | |
+|---|---|
+| `u16` | Its id |
+| time | When |
+
+`0x05`, an executor that writes or reads a topic:
+
+| Type | |
+|---|---|
+| `u16` | The executor's id |
+| `u8` | 0 if it writes, 1 if it reads |
+| time | Since when. 0 if before the recording |
+| text | The topic's name |
+
+`0x06`, what is known of a topic. Written again when more is known; the last one
+counts:
+
+| Type | |
+|---|---|
+| `u8` | 1 for a stream, 0 for a latest-value topic |
+| text | The topic's name |
+| the rest | How its values are made up: a `Structure`, as JSON |
+
+**Version 1**, up to 0.3.2, had only the first two. They came without the length of
+their body, and a sample had the length of its value, a `u32`, where the number of
+the write is now. `DebugFileReader` still reads it. The other way round, 0.3.2 and
+before refuse version 2.
 
 `DebugFileWriter` writes such a file by hand, e.g. to convert other data to it.

@@ -1,0 +1,30 @@
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AuRoRus recording</title>
+<style>/*STYLE*/</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <p id="summary"></p>
+  <button id="list" type="button" aria-expanded="false">Topics</button>
+  <button id="fit" type="button">Show all</button>
+</header>
+<p id="notice" hidden></p>
+<main>
+  <canvas id="diagram" aria-label="Diagram of the executors and the topics between them. Every topic is in the list as well."></canvas>
+  <aside id="panel" hidden aria-label="Details"></aside>
+</main>
+<footer>
+  <button id="play" type="button">Play</button>
+  <output id="clock"></output>
+  <canvas id="timeline" tabindex="0" role="slider" aria-label="Time"></canvas>
+  <label id="speed-label">Speed <input id="speed" type="range" min="-2" max="1" step="0.01" value="0"></label>
+  <button id="speed-value" type="button" title="Back to 1×"></button>
+</footer>
+<script id="data" type="application/json">/*DATA*/</script>
+<script>/*SCRIPT*/</script>
+</body>
+</html>

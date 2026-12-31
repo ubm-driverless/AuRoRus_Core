@@ -137,9 +137,12 @@ work, not what this relies on.
 | [`rate.rs`](../src/rate.rs) | `Ticker` |
 | [`algorithm.rs`](../src/algorithm.rs) | `Algorithm`, `Turn`, and the executor that runs one |
 | [`orchestrator.rs`](../src/orchestrator.rs) | `Orchestrator`: selecting, switching, the safe command |
+| [`graph.rs`](../src/graph.rs) | Who is there, and who asked for which topic. Internal, but for `Role` |
+| [`structure.rs`](../src/structure.rs) | `Structure`: how values are made up, and reading them with it |
 | [`debug_topic.rs`](../src/debug_topic.rs) | `DebugTopic`: a topic whatever its type |
 | [`debug_executor.rs`](../src/debug_executor.rs) | `DebugRecorder` |
 | [`debug_format.rs`](../src/debug_format.rs) | The recording's file format |
+| [`bin/aurorus-view/`](../src/bin/aurorus-view) | The program that [shows a recording](viewing.md): `data.rs` picks what the page is told, `layout.rs` places the boxes, `page.js` draws |
 | [`clock.rs`](../src/clock.rs), [`signals.rs`](../src/signals.rs), [`log.rs`](../src/log.rs) | Time stamps, Ctrl-C, colored lines |
 
 Every snippet in these guides is compiled by `cargo test`, and run where it can

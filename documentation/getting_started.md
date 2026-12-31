@@ -28,7 +28,7 @@ Those are the topics.
 
 ```toml
 [dependencies]
-aurorus = "0.3"
+aurorus = "0.4"
 serde = { version = "1", features = ["derive"] }
 ```
 

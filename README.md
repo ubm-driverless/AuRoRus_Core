@@ -37,7 +37,7 @@ others, so any can be replaced, tested or left out by itself.
 
 ```toml
 [dependencies]
-aurorus = "0.3"
+aurorus = "0.4"
 ```
 
 A sensor that writes a temperature 50 times a second, and a display that reacts to
@@ -137,9 +137,11 @@ More in [Benchmarks](documentation/benchmarks.md) and
    selecting them, and what happens on a switch
 6. [Recording and inspecting](documentation/recording.md): to a file, back again,
    and live
-7. [Testing](documentation/testing.md): executors and algorithms, reliably
-8. [Design](documentation/design.md): what it promises, and why it is as it is
-9. [Benchmarks](documentation/benchmarks.md): what they measure
+7. [Watching a recording](documentation/viewing.md): in the browser, as a diagram
+   whose topics light up as they were written
+8. [Testing](documentation/testing.md): executors and algorithms, reliably
+9. [Design](documentation/design.md): what it promises, and why it is as it is
+10. [Benchmarks](documentation/benchmarks.md): what they measure
 
 Every public type and method is described on [docs.rs](https://docs.rs/aurorus).
 
