@@ -33,7 +33,7 @@ use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Magic bytes at the start of every `.debug` file.
@@ -90,6 +90,67 @@ impl Sample {
 pub fn encode<T: Serialize>(value: &T) -> Vec<u8> {
     bincode::serde::encode_to_vec(value, bincode::config::standard())
         .expect("encoding a value for a recording should never fail")
+}
+
+/// A name for a file made now, without an extension: `YYYY_MM_DD__HH_mm_ss`,
+/// local time.
+pub fn generated_stem() -> String {
+    let now = crate::log::local_now();
+    format!(
+        "{:04}_{:02}_{:02}__{:02}_{:02}_{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+    )
+}
+
+/// The file name for a recording somebody asked to call `requested`, e.g. in a
+/// user interface: a [generated](generated_stem) one if blank, and with
+/// `extension` (without its dot) added if missing. Fails unless it is a plain
+/// name: no folders, no leading dot.
+///
+/// ```
+/// use aurorus::debug_format::file_name;
+///
+/// assert_eq!(file_name("lap", "debug").unwrap(), "lap.debug");
+/// assert_eq!(file_name("lap.debug", "debug").unwrap(), "lap.debug");
+/// assert!(file_name("../lap", "debug").is_err());
+/// ```
+pub fn file_name(requested: &str, extension: &str) -> Result<String, String> {
+    let requested = requested.trim();
+    if requested.starts_with('.') || requested.contains(['/', '\\']) {
+        return Err(format!(
+            "{requested:?} isn't a plain file name - no folders, no leading dot"
+        ));
+    }
+    let suffix = format!(".{extension}");
+    Ok(if requested.is_empty() {
+        generated_stem() + &suffix
+    } else if requested.ends_with(&suffix) {
+        requested.to_string()
+    } else {
+        format!("{requested}{suffix}")
+    })
+}
+
+/// `path` if there is nothing there yet, otherwise the first free one of
+/// `<stem>_2.<extension>`, `<stem>_3.<extension>`... next to it - as a recording
+/// overwrites the file it is given.
+pub fn unused_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let suffix = path.extension().map_or(String::new(), |extension| {
+        format!(".{}", extension.to_string_lossy())
+    });
+    (2_u64..)
+        .map(|n| path.with_file_name(format!("{stem}_{n}{suffix}")))
+        .find(|path| !path.exists())
+        .expect("some number is free")
 }
 
 fn io_err(message: impl Into<String>) -> io::Error {
@@ -312,16 +373,7 @@ impl DebugFileReader {
     /// Default filename for a freshly started session: `YYYY_MM_DD__HH_mm_ss.debug`,
     /// local time.
     pub fn generated_filename() -> String {
-        let now = crate::log::local_now();
-        format!(
-            "{:04}_{:02}_{:02}__{:02}_{:02}_{:02}.debug",
-            now.year(),
-            u8::from(now.month()),
-            now.day(),
-            now.hour(),
-            now.minute(),
-            now.second(),
-        )
+        generated_stem() + ".debug"
     }
 }
 
@@ -346,6 +398,38 @@ mod tests {
         };
         assert_eq!(sample.decode::<(u16, Vec<f64>, String)>(), Ok(value));
         assert!(sample.decode::<(u16, String, [f64; 9])>().is_err());
+    }
+
+    #[test]
+    fn a_blank_name_is_generated() {
+        let name = file_name("  ", "session").unwrap();
+        assert_eq!(name.len(), "2026_01_02__03_04_05.session".len());
+        assert!(name.ends_with(".session"));
+    }
+
+    #[test]
+    fn only_plain_names_are_taken() {
+        assert_eq!(file_name(" a.b ", "debug").unwrap(), "a.b.debug");
+        for name in ["../escape", "sub/file", "sub\\file", ".hidden", ".."] {
+            assert!(file_name(name, "debug").is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn an_unused_path_is_next_to_the_taken_ones() {
+        for (name, second, third) in [
+            ("taken.1.debug", "taken.1_2.debug", "taken.1_3.debug"),
+            ("taken", "taken_2", "taken_3"),
+        ] {
+            let paths = [name, second, third].map(temp_path);
+            for path in &paths {
+                std::fs::remove_file(path).ok();
+            }
+            for expected in &paths {
+                assert_eq!(&unused_path(&paths[0]), expected);
+                File::create(expected).unwrap();
+            }
+        }
     }
 
     #[test]

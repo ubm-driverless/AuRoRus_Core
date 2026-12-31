@@ -44,6 +44,21 @@ fn toggle(captain: &Captain, recorder: &DebugRecorder, on: bool) -> Result<(), S
 The number is how often, in Hz, it looks for something new. Folders in the path
 are created, and a file that is there already is **overwritten**.
 `DebugFileReader::generated_filename()` makes up a name from the date and time.
+For a name that a user typed, and not to overwrite anything:
+
+```rust
+use aurorus::debug_format::{file_name, unused_path};
+use std::path::{Path, PathBuf};
+
+/// `lap` becomes `recordings/lap.debug`, or `lap_2.debug` if that is taken.
+fn path_for(typed: &str) -> Result<PathBuf, String> {
+    // Made up if blank. An error if it isn't a plain name, e.g. `../lap`.
+    let name = file_name(typed, "debug")?;
+    Ok(unused_path(&Path::new("recordings").join(name)))
+}
+```
+
+The extension is up to you. `generated_stem()` is the date and time without one.
 
 - **It needs `Runner::run_until_stopped`**: a recording is a
   [group](executors.md#starting-and-stopping-parts-of-the-program) of executors.
@@ -65,6 +80,18 @@ let recorder = DebugRecorder::for_topics(
     vec!["position".to_string(), "target".to_string()],
 );
 ```
+
+**With the seeds of some topics**, while nobody has written them. For what is set
+once, when it is claimed, such as a configuration:
+
+```rust
+use aurorus::DebugRecorder;
+
+let recorder = DebugRecorder::new().with_seeds_of(vec!["configuration".to_string()]);
+```
+
+In the file a seed looks like any other value. So don't ask for a sensor's: it
+would read as a measurement.
 
 **With a note at the beginning**, e.g. the configuration that was used:
 `start_with` takes `DebugPreamble`s. Each becomes a topic with a single sample at
@@ -100,7 +127,9 @@ written since the last one.
 - A latest value written before the recording started is recorded with time 0. It
   is what held at the start.
 - A topic's **seed** isn't recorded, as nobody wrote it. A topic never written
-  isn't in the file at all.
+  isn't in the file at all. If asked for by `with_seeds_of` it is, with time 0, or for a topic
+  that appears later, when the recorder first saw it. A seed that was replaced
+  before the recorder looked isn't.
 - A topic that starts and stops with its group is recorded each time.
 
 Topics that don't change cost nothing. Encoding happens on the recorder's thread,

@@ -100,6 +100,8 @@ struct Shared {
     group: String,
     /// The only topics recorded, or `None` for every topic somebody writes.
     topics: Option<Vec<String>>,
+    /// The topics whose seed is recorded - see [`DebugRecorder::with_seeds_of`].
+    seeds_of: Vec<String>,
     status: DebugStatus,
     started_at: Option<Instant>,
     ended_at: Option<Instant>,
@@ -135,6 +137,7 @@ impl DebugRecorder {
         Self(Arc::new(Mutex::new(Shared {
             group,
             topics,
+            seeds_of: Vec::new(),
             status: DebugStatus {
                 state: DebugState::Idle,
                 path: None,
@@ -150,6 +153,16 @@ impl DebugRecorder {
             started_at: None,
             ended_at: None,
         })))
+    }
+
+    /// Records the seeds of `topics` as well, while nobody has written them, e.g.
+    /// of a configuration set once when it is claimed. Only of those this recorder
+    /// records anyway, and somebody claimed. In the file a seed looks like any
+    /// other value, so not of a sensor: its seed was never measured. Every clone
+    /// does so, from its next recording on.
+    pub fn with_seeds_of(self, topics: Vec<String>) -> Self {
+        self.0.lock().unwrap().seeds_of = topics;
+        self
     }
 
     /// Starts recording into `path` (created, or overwritten if it already exists)
@@ -211,11 +224,13 @@ impl DebugRecorder {
         shared.started_at = Some(Instant::now());
         shared.ended_at = None;
         let topics = shared.topics.clone();
+        let seeds_of = shared.seeds_of.clone();
         Ok(DebugExecutor {
             id: 0,
             path,
             frequency_hz,
             topics,
+            seeds_of,
             preamble,
             recorder: self.clone(),
         }
@@ -286,6 +301,8 @@ pub(crate) struct DebugExecutor {
     frequency_hz: f64,
     /// The only topics recorded, or `None` for every topic.
     topics: Option<Vec<String>>,
+    /// The topics whose seed is recorded, while they were never written.
+    seeds_of: Vec<String>,
     /// Written once, before anything else.
     preamble: Vec<DebugPreamble>,
     recorder: DebugRecorder,
@@ -305,6 +322,10 @@ impl DebugExecutor {
         let mut recorded: HashMap<String, u64> = HashMap::new();
         let mut ticker = Ticker::new(self.frequency_hz);
         let mut pace = Pace::new(self.frequency_hz);
+        // When a seed found now is said to be from: what is there at the first
+        // look held from the start. Taken before looking, so that no write that
+        // replaces the seed is earlier.
+        let mut seeds_at_us = 0;
         while captain.is_running(self.id) {
             for (name, topic) in captain.debug_topics_snapshot() {
                 let is_wanted = self.topics.as_ref().is_none_or(|only| only.contains(&name));
@@ -312,11 +333,20 @@ impl DebugExecutor {
                     && is_wanted
                 {
                     let writer = captain.name_of(writer);
-                    self.record_topic(&mut file, &name, &writer, &*topic, &mut recorded)?;
+                    self.record_topic(
+                        &mut file,
+                        &name,
+                        &writer,
+                        &*topic,
+                        seeds_at_us,
+                        &mut recorded,
+                    )?;
                 }
             }
             file.maybe_flush()?;
             ticker.wait();
+            let now_us = u128::from(crate::clock::now_unix_us());
+            seeds_at_us = now_us.saturating_sub(file.session_start_unix_micros()) as u64;
             if let Some(achieved_hz) = pace.tick() {
                 self.recorder.update(|status| {
                     status.achieved_hz = Some(achieved_hz);
@@ -334,12 +364,23 @@ impl DebugExecutor {
         name: &str,
         writer: &str,
         topic: &dyn DebugTopic,
+        seeds_at_us: u64,
         recorded: &mut HashMap<String, u64>,
     ) -> io::Result<()> {
         let count = topic.meta().write_count;
         // One that counts less than before is a new topic of the same name,
         // e.g. of a group stopped and started again.
         let last = recorded.get(name).copied().filter(|&last| last <= count);
+        if last.is_none()
+            && self.seeds_of.iter().any(|topic| topic == name)
+            && let Some(seed) = topic.read_encoded_seed()
+        {
+            let topic_id = file.topic_id(name, writer)?;
+            file.write_sample(topic_id, seeds_at_us, &seed)?;
+            recorded.insert(name.to_string(), 0);
+            self.recorder.update(|status| status.samples += 1);
+            return Ok(());
+        }
         // Without encoding anything, if there is nothing new.
         if count == last.unwrap_or(0) {
             return Ok(());
@@ -446,6 +487,7 @@ impl Executor for DebugExecutor {
             path: self.path.clone(),
             frequency_hz: self.frequency_hz,
             topics: self.topics.clone(),
+            seeds_of: self.seeds_of.clone(),
             preamble: self.preamble.clone(),
             recorder: self.recorder.clone(),
         })

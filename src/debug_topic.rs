@@ -26,6 +26,13 @@ pub trait DebugTopic: Any + Send + Sync {
     /// only the latest value.
     fn read_encoded_since(&self, write_count: u64) -> Vec<(Vec<u8>, WriteMeta)>;
 
+    /// The value the topic was registered with, as [`encode`] encodes it, while
+    /// nobody has written another. `None` from then on, and of a [`StreamTopic`],
+    /// which starts empty.
+    fn read_encoded_seed(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// The latest value as JSON - `None` if there is none yet, or if it would
     /// take more than `max_bytes`: it is given up on right then, so looking at
     /// something huge costs little.
@@ -50,6 +57,15 @@ impl<T: Clone + Send + Sync + Serialize + 'static> DebugTopic for RwLockTopic<T>
             .map(|latest| (encode(&latest.value), latest.meta))
             .into_iter()
             .collect()
+    }
+
+    fn read_encoded_seed(&self) -> Option<Vec<u8>> {
+        // Without copying the value, if it isn't the seed.
+        if self.meta().write_count > 0 {
+            return None;
+        }
+        let latest = self.read();
+        latest.is_seed().then(|| encode(&latest.value))
     }
 
     fn read_json(&self, max_bytes: usize) -> (Option<serde_json::Value>, WriteMeta) {

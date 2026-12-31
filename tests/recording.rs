@@ -208,3 +208,80 @@ fn a_topic_that_starts_over_is_still_recorded() {
     let last = recording.samples.last().unwrap();
     assert_eq!(last.decode::<u32>(), Ok(509));
 }
+
+/// Claims the topic "config", seeded with 7, and writes 8 to it later on if it
+/// `writes`.
+struct Config {
+    id: u16,
+    writes: bool,
+}
+
+impl Executor for Config {
+    fn init(&mut self, id: u16) {
+        self.id = id;
+    }
+    fn claim_writing_topics(&mut self, captain: &Captain) {
+        captain.claim_writer::<u32>("config", self.id, || 7);
+        captain.claim_writer::<u32>("not_asked_for", self.id, || 1);
+        captain.claim_stream::<u32>("empty", self.id, 10);
+    }
+    fn run(&mut self, captain: &Captain) {
+        std::thread::sleep(Duration::from_millis(150));
+        if self.writes {
+            let topic = captain.topic::<u32>("config");
+            topic.write(self.id, 8).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        captain.stop();
+    }
+    fn name(&self) -> String {
+        "Config".to_string()
+    }
+    fn fresh(&self) -> Box<dyn Executor> {
+        unreachable!("never restarted")
+    }
+}
+
+fn with_seeds() -> DebugRecorder {
+    let topics = ["config", "empty", "unclaimed", "no_such_topic"];
+    DebugRecorder::new().with_seeds_of(topics.map(str::to_string).to_vec())
+}
+
+/// What `recorder` records of a [`Config`]: when, and the value.
+fn record_config(recorder: DebugRecorder, name: &str, writes: bool) -> Vec<(u64, u32)> {
+    let path = std::env::temp_dir().join(format!("aurorus_{name}_{}.debug", std::process::id()));
+    let mut runner = Runner::new();
+    runner.add_executor(Config { id: 0, writes }.boxed());
+    // Claimed by nobody: never recorded.
+    runner.register_topic("unclaimed", || 1_u32);
+    runner.add_group("debug", vec![recorder.begin(path.clone(), 100.0).unwrap()]);
+    runner.run_until_stopped();
+
+    let recording = DebugFileReader::open(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    let status = recorder.status();
+    assert_eq!(status.samples, recording.samples.len() as u64);
+    assert_eq!(status.missed_writes, 0);
+    assert!(recording.topics.iter().all(|topic| topic.name == "config"));
+    recording
+        .samples
+        .iter()
+        .map(|sample| (sample.timestamp_us, sample.decode().unwrap()))
+        .collect()
+}
+
+#[test]
+fn seeds_are_recorded_only_if_asked_for() {
+    assert_eq!(record_config(DebugRecorder::new(), "no_seed", false), []);
+    let seeds = record_config(with_seeds(), "seed", false);
+    assert_eq!(seeds, [(0, 7)], "once, from the start");
+}
+
+#[test]
+fn what_replaces_a_seed_is_recorded_after_it() {
+    let samples = record_config(with_seeds(), "replaced", true);
+    let [(0, 7), (written_us, 8)] = samples[..] else {
+        panic!("{samples:?}");
+    };
+    assert!(written_us > 0);
+}
