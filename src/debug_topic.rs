@@ -9,6 +9,29 @@ use serde::Serialize;
 use std::any::Any;
 use std::io::{self, Write};
 
+/// Values yet to be learnt from. That may take long, so the recorder has another
+/// thread do it.
+#[doc(hidden)]
+pub struct Lesson(Box<dyn FnOnce(&mut Structure) -> bool + Send>);
+
+impl Lesson {
+    fn of<T: Serialize + Send + 'static>(values: Vec<T>) -> Self {
+        Self(Box::new(move |structure| {
+            let mut is_new = false;
+            for value in &values {
+                is_new |= structure.learn(value);
+            }
+            is_new
+        }))
+    }
+
+    /// Adds to `structure` what the values tell. Returns whether that was anything
+    /// new.
+    pub(crate) fn learn(self, structure: &mut Structure) -> bool {
+        (self.0)(structure)
+    }
+}
+
 /// Either kind of topic, whatever its values are: see
 /// [`crate::Captain::debug_topics_snapshot`].
 pub trait DebugTopic: Any + Send + Sync {
@@ -38,6 +61,22 @@ pub trait DebugTopic: Any + Send + Sync {
     /// Adds to `structure` what the latest value tells, or the seed. Returns
     /// whether that was anything new.
     fn learn_latest(&self, structure: &mut Structure) -> bool;
+
+    /// [`read_encoded_since`](Self::read_encoded_since), with the same values to
+    /// learn from later.
+    #[doc(hidden)]
+    fn read_with_lesson_since(
+        &self,
+        write_count: u64,
+    ) -> (Vec<(Vec<u8>, WriteMeta)>, Option<Lesson>) {
+        (self.read_encoded_since(write_count), None)
+    }
+
+    /// The latest value, or the seed, to learn from later.
+    #[doc(hidden)]
+    fn latest_lesson(&self) -> Option<Lesson> {
+        None
+    }
 
     /// The value the topic was registered with, as [`encode`] encodes it, while
     /// nobody has written another. `None` from then on, and of a [`StreamTopic`],
@@ -79,6 +118,21 @@ impl<T: Clone + Send + Sync + Serialize + 'static> DebugTopic for RwLockTopic<T>
 
     fn learn_latest(&self, structure: &mut Structure) -> bool {
         structure.learn(&self.read().value)
+    }
+
+    fn read_with_lesson_since(
+        &self,
+        write_count: u64,
+    ) -> (Vec<(Vec<u8>, WriteMeta)>, Option<Lesson>) {
+        let Some(latest) = self.read_newer(write_count) else {
+            return (Vec::new(), None);
+        };
+        let encoded = vec![(encode(&latest.value), latest.meta)];
+        (encoded, Some(Lesson::of(vec![latest.value])))
+    }
+
+    fn latest_lesson(&self) -> Option<Lesson> {
+        Some(Lesson::of(vec![self.read().value]))
     }
 
     fn read_encoded_since(&self, write_count: u64) -> Vec<(Vec<u8>, WriteMeta)> {
@@ -137,6 +191,23 @@ impl<T: Clone + Send + Sync + Serialize + 'static> DebugTopic for StreamTopic<T>
     fn learn_latest(&self, structure: &mut Structure) -> bool {
         self.latest()
             .is_some_and(|latest| structure.learn(&latest.value))
+    }
+
+    fn read_with_lesson_since(
+        &self,
+        write_count: u64,
+    ) -> (Vec<(Vec<u8>, WriteMeta)>, Option<Lesson>) {
+        let values = self.since(write_count).values;
+        let encoded = values
+            .iter()
+            .map(|stamped| (encode(&stamped.value), stamped.meta))
+            .collect();
+        let values = values.into_iter().map(|stamped| stamped.value).collect();
+        (encoded, Some(Lesson::of::<T>(values)))
+    }
+
+    fn latest_lesson(&self) -> Option<Lesson> {
+        self.latest().map(|latest| Lesson::of(vec![latest.value]))
     }
 
     fn read_encoded_since(&self, write_count: u64) -> Vec<(Vec<u8>, WriteMeta)> {

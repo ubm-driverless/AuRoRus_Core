@@ -6,6 +6,7 @@ use aurorus::{
     Captain, DebugRecorder, Executor, Field, Next, Role, Runner, Structure, Ticker, Value,
 };
 use std::any::Any;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 /// Writes `count` numbers at 1 kHz: far faster than the recorder looks.
@@ -439,4 +440,63 @@ fn a_recording_is_read_without_its_types() {
             Value::Option(Some(Box::new(label))),
         ]))
     );
+}
+
+/// Counts how often the recorder's own thread takes one apart.
+#[derive(Clone)]
+struct Counted;
+
+static ON_THE_RECORDER: AtomicU32 = AtomicU32::new(0);
+
+impl serde::Serialize for Counted {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if std::thread::current().name() == Some("Debug") {
+            ON_THE_RECORDER.fetch_add(1, Ordering::Relaxed);
+        }
+        serializer.serialize_u8(1)
+    }
+}
+
+/// Writes one [`Counted`].
+struct Counting {
+    id: u16,
+}
+
+impl Executor for Counting {
+    fn init(&mut self, id: u16) {
+        self.id = id;
+    }
+    fn claim_writing_topics(&mut self, captain: &Captain) {
+        captain.claim_stream::<Counted>("counted", self.id, 1);
+    }
+    fn run(&mut self, captain: &Captain) {
+        std::thread::sleep(Duration::from_millis(100));
+        let topic = captain.claim_stream::<Counted>("counted", self.id, 1);
+        topic.write(self.id, Counted).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        captain.stop();
+    }
+    fn name(&self) -> String {
+        "Counting".to_string()
+    }
+    fn fresh(&self) -> Box<dyn Executor> {
+        unreachable!("never restarted")
+    }
+}
+
+/// While it did, it would miss writes of other topics.
+#[test]
+fn the_recorder_does_not_find_out_structures_itself() {
+    let path = std::env::temp_dir().join(format!("aurorus_counted_{}.debug", std::process::id()));
+    let recorder = DebugRecorder::new();
+    let mut runner = Runner::new();
+    runner.add_executor(Counting { id: 0 }.boxed());
+    runner.add_group("debug", vec![recorder.begin(path.clone(), 100.0).unwrap()]);
+    runner.run_until_stopped();
+    let recording = DebugFileReader::open(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    assert_eq!(recording.samples.len(), 1);
+    assert_eq!(recording.details["counted"].structure, Structure::U8);
+    let times = ON_THE_RECORDER.load(Ordering::Relaxed);
+    assert_eq!(times, 1, "to encode it, and no more");
 }

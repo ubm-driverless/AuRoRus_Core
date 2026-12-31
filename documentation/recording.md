@@ -160,8 +160,9 @@ value. Not noticed are:
 What a value doesn't show isn't known: the content of a list that was always empty, or
 an enum's variant that never came up. A preamble has no such description.
 
-Finding it out takes the recorder a moment for every value: about 1 ms for 1 MB of
-bytes, 4 ms for a list of 100,000 small structs. Writers don't wait for it.
+Finding it out takes a moment for every value: about 1 ms for 1 MB of bytes, 4 ms for
+a list of 100,000 small structs. A thread of its own does it, so neither the writers
+nor the recorder wait for it, unless over 64 MB of values are left to look at.
 
 ## What can be recorded
 

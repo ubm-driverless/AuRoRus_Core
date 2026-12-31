@@ -11,7 +11,7 @@
 
 use crate::captain::Captain;
 use crate::debug_format::{DebugFileWriter, Link, TopicDetails};
-use crate::debug_topic::DebugTopic;
+use crate::debug_topic::{DebugTopic, Lesson};
 use crate::executor::Executor;
 use crate::graph::Role;
 use crate::rate::Ticker;
@@ -19,7 +19,10 @@ use crate::structure::Structure;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Name of the group a recording runs as - see [`Captain::spawn_group`].
@@ -313,6 +316,23 @@ pub(crate) struct DebugExecutor {
 impl DebugExecutor {
     /// Records until told to stop, then flushes.
     fn record(&self, captain: &Captain) -> io::Result<()> {
+        let backlog = AtomicUsize::new(0);
+        // Finding out how a large value is made up takes long enough for others to
+        // be overwritten meanwhile: another thread does so.
+        thread::scope(|scope| {
+            let (lessons, to_learn) = mpsc::channel();
+            let (learnt, details) = mpsc::channel();
+            scope.spawn(|| learn(to_learn, learnt, &backlog));
+            let school = School {
+                lessons,
+                details,
+                backlog: &backlog,
+            };
+            self.record_with(captain, school)
+        })
+    }
+
+    fn record_with(&self, captain: &Captain, school: School) -> io::Result<()> {
         let mut file = DebugFileWriter::create(&self.path, self.frequency_hz)?;
         println!("recording debug session to {:?}", self.path);
         for preamble in &self.preamble {
@@ -332,11 +352,9 @@ impl DebugExecutor {
                 if !self.wants(&name) {
                     continue;
                 }
-                if !recorded.structures.contains_key(&name) {
-                    let mut structure = Structure::default();
-                    topic.learn_latest(&mut structure);
-                    write_details(&mut file, &name, &*topic, &structure)?;
-                    recorded.structures.insert(name.clone(), structure);
+                if recorded.known.insert(name.clone()) {
+                    // Also of a topic that is never written.
+                    school.send(&name, &*topic, topic.latest_lesson(), 0);
                 }
                 if let Some(writer) = topic.writer() {
                     let writer = captain.name_of(writer);
@@ -347,10 +365,14 @@ impl DebugExecutor {
                         &*topic,
                         seeds_at_us,
                         &mut recorded,
+                        &school,
                     )?;
                 }
             }
             self.record_graph(&mut file, captain, &mut recorded)?;
+            for (topic, details) in school.details.try_iter() {
+                file.write_details(&topic, &details)?;
+            }
             file.maybe_flush()?;
             ticker.wait();
             let now_us = u128::from(crate::clock::now_unix_us());
@@ -364,6 +386,9 @@ impl DebugExecutor {
         }
         // Who stopped by itself since the last look.
         self.record_graph(&mut file, captain, &mut recorded)?;
+        for (topic, details) in school.finish() {
+            file.write_details(&topic, &details)?;
+        }
         file.flush()
     }
 
@@ -422,6 +447,7 @@ impl DebugExecutor {
     }
 
     /// Records what was written to one topic since last time.
+    #[allow(clippy::too_many_arguments)]
     fn record_topic(
         &self,
         file: &mut DebugFileWriter,
@@ -430,21 +456,19 @@ impl DebugExecutor {
         topic: &dyn DebugTopic,
         seeds_at_us: u64,
         recorded: &mut Recorded,
+        school: &School,
     ) -> io::Result<()> {
         let count = topic.meta().write_count;
         // One that counts less than before is a new topic of the same name,
         // e.g. of a group stopped and started again.
         let last = recorded.counts.get(name).copied();
         let last = last.filter(|&last| last <= count);
-        let structure = recorded.structures.entry(name.to_string()).or_default();
         if last.is_none()
             && self.seeds_of.iter().any(|topic| topic == name)
             && let Some(seed) = topic.read_encoded_seed()
         {
             // Usually known by now, unless the topic is a new one.
-            if topic.learn_latest(structure) {
-                write_details(file, name, topic, structure)?;
-            }
+            school.send(name, topic, topic.latest_lesson(), seed.len());
             let topic_id = file.topic_id(name, writer)?;
             file.write_sample(topic_id, seeds_at_us, 0, &seed)?;
             recorded.counts.insert(name.to_string(), 0);
@@ -458,11 +482,9 @@ impl DebugExecutor {
         let started_us = file.session_start_unix_micros();
         let topic_id = file.topic_id(name, writer)?;
         let mut previous = last;
-        let (values, is_new) = topic.read_and_learn_since(last.unwrap_or(0), structure);
-        // Before the values that need it.
-        if is_new {
-            write_details(file, name, topic, structure)?;
-        }
+        let (values, lesson) = topic.read_with_lesson_since(last.unwrap_or(0));
+        let size = values.iter().map(|(payload, _)| payload.len()).sum();
+        school.send(name, topic, lesson, size);
         for (payload, meta) in values {
             let written_us = u128::from(meta.written_at_unix_us);
             // A latest value from before the recording still held when it
@@ -491,8 +513,8 @@ impl DebugExecutor {
 struct Recorded {
     /// The `write_count` each topic was last recorded at.
     counts: HashMap<String, u64>,
-    /// How the values of each topic are made up, as far as known.
-    structures: HashMap<String, Structure>,
+    /// The topics whose details are, or are about to be.
+    known: HashSet<String>,
     /// The executors whose start and whose stop are recorded.
     started: HashSet<u16>,
     stopped: HashSet<u16>,
@@ -501,17 +523,86 @@ struct Recorded {
     graph_version: u64,
 }
 
-fn write_details(
-    file: &mut DebugFileWriter,
-    name: &str,
-    topic: &dyn DebugTopic,
-    structure: &Structure,
-) -> io::Result<()> {
-    let details = TopicDetails {
-        is_stream: topic.is_stream(),
-        structure: structure.clone(),
-    };
-    file.write_details(name, &details)
+/// How many bytes of values may wait to be learnt from. With more, the recorder
+/// waits, rather than fill the memory.
+const MAX_BACKLOG: usize = 64 << 20;
+
+/// Values of one topic to learn from.
+struct Homework {
+    topic: String,
+    is_stream: bool,
+    lesson: Option<Lesson>,
+    /// About how many bytes the values take.
+    size: usize,
+}
+
+/// The recorder's end of the thread that finds out how values are made up.
+struct School<'a> {
+    lessons: Sender<Homework>,
+    /// What is new about each topic.
+    details: Receiver<(String, TopicDetails)>,
+    /// How many bytes of values are waiting.
+    backlog: &'a AtomicUsize,
+}
+
+impl School<'_> {
+    fn send(&self, name: &str, topic: &dyn DebugTopic, lesson: Option<Lesson>, size: usize) {
+        while self.backlog.load(Ordering::Relaxed) > MAX_BACKLOG {
+            thread::sleep(Duration::from_micros(200));
+        }
+        self.backlog.fetch_add(size, Ordering::Relaxed);
+        let homework = Homework {
+            topic: name.to_string(),
+            is_stream: topic.is_stream(),
+            lesson,
+            size,
+        };
+        if self.lessons.send(homework).is_err() {
+            // The thread panicked: nothing is waiting any more.
+            self.backlog.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits for everything to be learnt, and returns what is new.
+    fn finish(self) -> impl Iterator<Item = (String, TopicDetails)> {
+        drop(self.lessons);
+        self.details.into_iter()
+    }
+}
+
+/// Has nobody wait for a thread that is gone.
+struct NoBacklog<'a>(&'a AtomicUsize);
+
+impl Drop for NoBacklog<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Learns from everything that arrives, until there is no more to come.
+fn learn(
+    lessons: Receiver<Homework>,
+    details: Sender<(String, TopicDetails)>,
+    backlog: &AtomicUsize,
+) {
+    let _no_backlog = NoBacklog(backlog);
+    let mut structures: HashMap<String, Structure> = HashMap::new();
+    for homework in lessons {
+        let is_first = !structures.contains_key(&homework.topic);
+        let structure = structures.entry(homework.topic.clone()).or_default();
+        let is_new = homework
+            .lesson
+            .is_some_and(|lesson| lesson.learn(structure));
+        backlog.fetch_sub(homework.size, Ordering::Relaxed);
+        if is_first || is_new {
+            let known = TopicDetails {
+                is_stream: homework.is_stream,
+                structure: structure.clone(),
+            };
+            // Nobody listens any more if the recording failed.
+            let _ = details.send((homework.topic, known));
+        }
+    }
 }
 
 /// Measures the rate achieved, over one [`RATE_WINDOW`] after the other.
