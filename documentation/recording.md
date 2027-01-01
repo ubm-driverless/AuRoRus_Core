@@ -274,6 +274,23 @@ fn print_all(captain: &Captain) {
 huge value costs little. It is also `None` for what JSON can't express, such as a
 map whose keys aren't strings. JSON has no infinity nor NaN: they become `null`.
 
+`Captain::links` says who writes and who reads each of them, as far as
+[recordings](#who-writes-and-reads-what) know it, e.g. to draw a graph:
+
+```rust,no_run
+use aurorus::{Captain, Role};
+
+fn print_links(captain: &Captain) {
+    for link in captain.links() {
+        let executor = captain.name_of(link.executor_id);
+        match link.role {
+            Role::Writer => println!("{executor} -> {}", link.topic),
+            Role::Reader => println!("{} -> {executor}", link.topic),
+        }
+    }
+}
+```
+
 To tell whether something changed since the last look, compare
 `(captain.epoch(), meta.write_count)`. The count alone starts over on a restart.
 

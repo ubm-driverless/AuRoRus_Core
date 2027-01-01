@@ -73,7 +73,7 @@ pub use debug_executor::{
 };
 pub use debug_topic::DebugTopic;
 pub use executor::Executor;
-pub use graph::Role;
+pub use graph::{Link, Role};
 pub use orchestrator::{
     AlgorithmStatus, Orchestrator, OrchestratorStatus, Selection, Switch, command_topic,
     report_topic, selection_topic, status_topic,

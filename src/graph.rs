@@ -1,5 +1,5 @@
 //! Who is there, and who asked for which topic: what a [`crate::Captain`] notes
-//! by itself, for recordings to hold.
+//! by itself, for recordings to hold and for [`crate::Captain::links`].
 
 use crate::clock;
 use std::cell::Cell;
@@ -15,6 +15,17 @@ pub enum Role {
     /// It asked for the topic, or subscribed to it. Whether it ever looks at a
     /// value isn't known.
     Reader,
+}
+
+/// That an executor has to do with a topic: see [`crate::Captain::links`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Link {
+    /// The executor.
+    pub executor_id: u16,
+    /// The topic's name.
+    pub topic: String,
+    /// What the executor has to do with it.
+    pub role: Role,
 }
 
 /// One executor's life, on [`crate::clock`].
@@ -98,6 +109,27 @@ impl Graph {
                 self.version.fetch_add(1, Ordering::Release);
                 clock::now_unix_us()
             });
+    }
+
+    /// Every link, but for those of executors whose topics are gone.
+    pub(crate) fn links(&self) -> Vec<Link> {
+        let notes = self.notes.lock().unwrap();
+        let is_there = |id| {
+            !notes
+                .executors
+                .get(id)
+                .is_some_and(|life| life.is_forgotten)
+        };
+        notes
+            .links
+            .keys()
+            .filter(|(id, ..)| is_there(id))
+            .map(|(id, topic, role)| Link {
+                executor_id: *id,
+                topic: topic.clone(),
+                role: *role,
+            })
+            .collect()
     }
 
     /// Everything noted, if that is more than at `version`, which becomes the

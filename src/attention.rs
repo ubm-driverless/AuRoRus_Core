@@ -23,11 +23,13 @@ impl RunFlags {
     }
 
     pub(crate) fn is_running(&self, id: u16) -> bool {
-        self.all.load(Ordering::Relaxed) && self.each[id as usize].load(Ordering::Relaxed)
+        // Whoever sees that everything stops also sees what was written before that:
+        // whether a restart was requested.
+        self.all.load(Ordering::Acquire) && self.each[id as usize].load(Ordering::Relaxed)
     }
 
     pub(crate) fn stop_all(&self) {
-        self.all.store(false, Ordering::Relaxed);
+        self.all.store(false, Ordering::Release);
     }
 
     pub(crate) fn stop(&self, id: u16) {

@@ -235,7 +235,10 @@ what has piled up since. What is to survive goes into an `Arc` that `fresh`
 clones.
 
 Whoever looks from outside, such as a web page, can tell the runs apart by
-`captain.epoch()`: a number that is different after every restart.
+`captain.epoch()`: a number that is different after every restart. An executor that
+serves them can tell them what comes next once it was told to stop:
+`captain.is_restart_requested()` is true if everything starts over, unless a
+`StopHandle` was used as well, and false if it ends.
 
 ## When something goes wrong
 

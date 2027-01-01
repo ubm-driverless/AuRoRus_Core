@@ -137,7 +137,7 @@ work, not what this relies on.
 | [`rate.rs`](../src/rate.rs) | `Ticker` |
 | [`algorithm.rs`](../src/algorithm.rs) | `Algorithm`, `Turn`, and the executor that runs one |
 | [`orchestrator.rs`](../src/orchestrator.rs) | `Orchestrator`: selecting, switching, the safe command |
-| [`graph.rs`](../src/graph.rs) | Who is there, and who asked for which topic. Internal, but for `Role` |
+| [`graph.rs`](../src/graph.rs) | Who is there, and who asked for which topic. Internal, but for `Role` and `Link` |
 | [`structure.rs`](../src/structure.rs) | `Structure`: how values are made up, and reading them with it |
 | [`debug_topic.rs`](../src/debug_topic.rs) | `DebugTopic`: a topic whatever its type |
 | [`debug_executor.rs`](../src/debug_executor.rs) | `DebugRecorder` |
