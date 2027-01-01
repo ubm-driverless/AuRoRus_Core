@@ -4,7 +4,7 @@
 use crate::attention::{Attention, RunFlags};
 use crate::debug_topic::DebugTopic;
 use crate::executor::Executor;
-use crate::graph::{Acting, Graph, Notes, Role};
+use crate::graph::{Acting, Graph, Link, Notes, Role};
 use crate::log::{self, LogColor};
 use crate::stream::StreamTopic;
 use crate::subscription::{StreamSubscription, Subscription};
@@ -202,8 +202,9 @@ impl Captain {
 
     /// The topic `name`. Ends the process if there is none of `T`.
     ///
-    /// On an executor's own thread, recordings note that it reads the topic,
-    /// unless it is the writer. They don't on a thread that it started itself.
+    /// On an executor's own thread, [`links`](Self::links) and recordings note
+    /// that it reads the topic, unless it is the writer. They don't on a thread
+    /// that it started itself.
     pub fn topic<T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static>(
         &self,
         name: &str,
@@ -301,6 +302,20 @@ impl Captain {
             .collect()
     }
 
+    /// Who writes and who reads each topic there is right now, ordered by
+    /// executor - for displaying how everything is connected. [`Role`] says what
+    /// counts as reading, and [`name_of`](Self::name_of) what an executor is
+    /// called.
+    ///
+    /// An executor that returned or panicked is still in it, as its topics are
+    /// still there, until its group is stopped.
+    pub fn links(&self) -> Vec<Link> {
+        let mut links = self.graph.links();
+        let topics = self.topics.read().unwrap();
+        links.retain(|link| topics.contains_key(&link.topic));
+        links
+    }
+
     // ---- Executors ----
 
     /// Notes what the executor `id` is called, for [`name_of`](Self::name_of).
@@ -337,6 +352,17 @@ impl Captain {
     pub fn request_restart(&self) {
         self.restart_requested.store(true, Ordering::Relaxed);
         self.stop();
+    }
+
+    /// Whether a [restart](Self::request_restart) was requested. An executor that
+    /// was told to stop can tell by it whether everything is about to start over,
+    /// or to end.
+    ///
+    /// A [`crate::StopHandle::stop`] before or after the request keeps the restart
+    /// from happening, which this doesn't say: see
+    /// [`is_stopped`](crate::StopHandle::is_stopped).
+    pub fn is_restart_requested(&self) -> bool {
+        self.restart_requested.load(Ordering::Relaxed)
     }
 
     /// Asks the [`crate::Runner`] to start `executors` while everything else
@@ -376,11 +402,6 @@ impl Captain {
             .unwrap()
             .recv()
             .expect("the sender lives as long as the captain")
-    }
-
-    /// Whether a restart was requested.
-    pub(crate) fn is_restart_requested(&self) -> bool {
-        self.restart_requested.load(Ordering::Relaxed)
     }
 
     /// Tells the executors `ids` to stop.
@@ -489,6 +510,69 @@ mod tests {
             .map(|(name, _)| name)
             .collect();
         assert_eq!(names, vec!["kept".to_string()]);
+    }
+
+    #[test]
+    fn links_say_who_writes_and_reads_the_topics_there_are() {
+        let captain = Captain::new();
+        captain.claim_writer::<u32>("kept", 1, || 0);
+        captain.claim_writer::<u32>("gone", 2, || 0);
+        captain.claim_stream::<u32>("stream", 1, 4);
+        captain.set_name(2, "Gone".to_string());
+        captain.subscribe::<u32>("kept", 2);
+        captain.subscribe::<u32>("gone", 3);
+        captain.subscribe_stream::<u32>("stream", 3);
+        {
+            let _acting = captain.act_as(1);
+            captain.topic::<u32>("gone");
+            // Its own: it only writes it.
+            captain.topic::<u32>("kept");
+        }
+        // Nobody in particular.
+        captain.topic::<u32>("kept");
+
+        let link = |executor_id, topic: &str, role| Link {
+            executor_id,
+            topic: topic.to_string(),
+            role,
+        };
+        use Role::{Reader, Writer};
+        assert_eq!(
+            captain.links(),
+            [
+                link(1, "gone", Reader),
+                link(1, "kept", Writer),
+                link(1, "stream", Writer),
+                link(2, "gone", Writer),
+                link(2, "kept", Reader),
+                link(3, "gone", Reader),
+                link(3, "stream", Reader),
+            ]
+        );
+
+        // Takes its topics along, and whoever read those.
+        captain.forget_executors(&[2]);
+        assert_eq!(
+            captain.links(),
+            [
+                link(1, "kept", Writer),
+                link(1, "stream", Writer),
+                link(3, "stream", Reader),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_restart_is_a_restart() {
+        let captain = Captain::new();
+        assert!(!captain.is_restart_requested());
+        captain.stop();
+        assert!(!captain.is_restart_requested());
+
+        let captain = Captain::new();
+        captain.request_restart();
+        assert!(captain.is_restart_requested());
+        assert!(!captain.is_running(1));
     }
 
     #[test]
